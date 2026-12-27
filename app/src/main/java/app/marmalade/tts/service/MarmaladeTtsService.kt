@@ -44,8 +44,6 @@ import app.marmalade.tts.install.InstallState
 import app.marmalade.tts.install.InstalledBundle
 import app.marmalade.tts.install.isInFlight
 import app.marmalade.tts.audio.StreamingEffectChain
-import app.marmalade.tts.audio.watermark.Watermark
-import app.marmalade.tts.audio.watermark.markedInOrder
 import app.marmalade.tts.engine.EngineRegistry
 import app.marmalade.tts.engine.GraceWarning
 import app.marmalade.tts.engine.PocketEngine
@@ -117,10 +115,6 @@ import kotlinx.coroutines.withContext
 //   EffectChain.applyChain(pcm, sampleRate, effectBlocks)
 //      │  the chain resolved from the alias's effectId via EffectResolver.
 //      │  An empty chain is identity (no allocation).
-//      ▼
-//   Watermark (#163, on-device engines only): AudioSeal's inaudible mark,
-//      │  the last step, on its own thread, pipelined with the engine
-//      │  (audio/watermark/, markedInOrder).
 //      ▼
 //   pcm → little-endian ByteArray → chunked writes via
 //          callback.audioAvailable(buf, offset, n)  while
@@ -197,9 +191,6 @@ class MarmaladeTtsService : TextToSpeechService() {
     @Inject lateinit var languageRoute: LanguageRoute
 
     @Inject lateinit var installer: EngineInstaller
-
-    /** The last step of every on-device synthesis (#163): see [markedInOrder]. */
-    @Inject lateinit var watermark: Watermark
 
     /** The name of the screen reader of a package when it is one that is on, else null (#327; tests replace it). */
     internal var screenReaderLabelOf: (callerPackage: String) -> String? = { NoVoiceLine.screenReaderLabel(this, it) }
@@ -520,9 +511,6 @@ class MarmaladeTtsService : TextToSpeechService() {
                 }
                 val routed = engineNameFor(voiceId)
                 Log.i(TAG, "warm-up: $routed for lang=$lang (voice $voiceId)")
-                // The marker too (#163), unless the voice is a cloud one; a
-                // Persistent warm-up gets it from EngineWarmup.
-                if (routed != CloudApiVoiceCatalog.ENGINE) watermark.warmUpAsync()
                 engineHandleFor(routed).ensureModelLoaded()
             } catch (ex: Exception) {
                 // Not-installed is the common case; a real failure resurfaces
@@ -793,7 +781,6 @@ class MarmaladeTtsService : TextToSpeechService() {
         val quiet = NeverAnError(clientCallback)
         val key = LineAudio.Key(
             line.voiceId, line.speed, line.effectBlocks, line.sentencePauseMs, line.phonemizationLanguage, line.text!!,
-            marked = watermark.isOn(),
         )
         // Said before in this process: its audio again, no render or provider request (review N1).
         lineAudio[key]?.let { audio ->
@@ -1195,50 +1182,48 @@ class MarmaladeTtsService : TextToSpeechService() {
         // A piece whose first chunk the chain held back entirely starts with
         // the next audio that comes out.
         var pieceStartHeld = false
-        // The watermark is the last step, after speed and effects (#163),
-        // pipelined: the engine keeps rendering while earlier audio is marked.
-        markedInOrder(
-            stage = { ready -> markStage(engineName, committedRate, ready) },
-            delayMs = watermark::delayMs,
-            produce = { emit ->
-                // The alias's pause between sentences (#96): the engine adds it, and
-                // the paragraph pause at a blank line, all in this one request.
-                streamForEngine(
-                    engineName,
-                    text,
-                    params.voiceId,
-                    plan.speed,
-                    params.phonemizationLanguage,
-                    plan.playbackRate,
-                    pauseFor(engineName, params),
-                ).collect { audio ->
-                    val c = chain ?: StreamingEffectChain(plan.blocks, audio.sampleRate).also {
-                        chain = it
-                        if (audio.sampleRate != committedRate) {
-                            Log.w(
-                                TAG,
-                                "${params.voiceId} emits ${audio.sampleRate}Hz but the stream " +
-                                    "committed ${committedRate}Hz — playback will be pitch-shifted",
-                            )
-                        }
-                    }
-                    val shaped = c.process(audio.pcm)
-                    val pieceStart = audio.resumePoint || pieceStartHeld
-                    pieceStartHeld = pieceStart && shaped.isEmpty()
-                    if (shaped.isNotEmpty()) emit(shaped, pieceStart)
+        // The alias's pause between sentences (#96): the engine adds it, and
+        // the paragraph pause at a blank line, all in this one request.
+        streamForEngine(
+            engineName,
+            text,
+            params.voiceId,
+            plan.speed,
+            params.phonemizationLanguage,
+            plan.playbackRate,
+            pauseFor(engineName, params),
+        ).collect { audio ->
+            val c = chain ?: StreamingEffectChain(plan.blocks, audio.sampleRate).also {
+                chain = it
+                if (audio.sampleRate != committedRate) {
+                    Log.w(
+                        TAG,
+                        "${params.voiceId} emits ${audio.sampleRate}Hz but the stream " +
+                            "committed ${committedRate}Hz — playback will be pitch-shifted",
+                    )
                 }
-                // Drain the effect tail (e.g. reverb ring-out) as a final chunk.
-                chain?.flush()?.takeIf { it.isNotEmpty() }?.let { tail -> emit(tail, pieceStartHeld) }
-            },
-            consume = { pcm, pieceStart, first ->
-                if (pieceStart && first) {
+            }
+            val shaped = c.process(audio.pcm)
+            val pieceStart = audio.resumePoint || pieceStartHeld
+            pieceStartHeld = pieceStart && shaped.isEmpty()
+            if (shaped.isNotEmpty()) {
+                if (pieceStart) {
                     if (pieceStarts.isNotEmpty()) pieceStarts.append(',')
                     pieceStarts.append(sent)
                 }
-                streamPcm(callback, pcm)
-                sent += pcm.size
-            },
-        )
+                streamPcm(callback, shaped)
+                sent += shaped.size
+            }
+        }
+        // Drain the effect tail (e.g. reverb ring-out) as a final chunk.
+        chain?.flush()?.takeIf { it.isNotEmpty() }?.let { tail ->
+            if (pieceStartHeld) {
+                if (pieceStarts.isNotEmpty()) pieceStarts.append(',')
+                pieceStarts.append(sent)
+            }
+            streamPcm(callback, tail)
+            sent += tail.size
+        }
         // Info, so release builds keep it: the release gate reads it.
         Log.i(TAG, "pieces: starts=$pieceStarts samples=$sent")
         callback.done()
@@ -1269,11 +1254,7 @@ class MarmaladeTtsService : TextToSpeechService() {
         when (result) {
             is PipelineResult.Empty -> callback.done()
             is PipelineResult.Audio -> {
-                markedInOrder(
-                    stage = { ready -> markStage(engineName, result.sampleRate, ready) },
-                    produce = { emit -> emit(result.pcm, Unit) },
-                    consume = { pcm, _, _ -> streamPcm(callback, pcm) },
-                )
+                streamPcm(callback, result.pcm)
                 callback.done()
             }
         }
@@ -1772,21 +1753,6 @@ class MarmaladeTtsService : TextToSpeechService() {
     }
 
     /**
-     * The watermark stage for one request at [sampleRate] (#163); none for the
-     * cloud engine (cloud voices aren't marked). Whole engine slices go in, so
-     * no minimum window; a second of audio at most per window keeps the
-     * first sound and the marker's memory small. (A shorter first window,
-     * debug knob `watermarkFirstMs`, sped the first sound up but made Kokoro
-     * stutter in its second sentence on the 6a: #163.)
-     */
-    private fun <T> markStage(engineName: String, sampleRate: Int, ready: () -> Unit) =
-        if (engineName == CloudApiVoiceCatalog.ENGINE) {
-            null
-        } else {
-            watermark.stage<T>(sampleRate, minWindowMs = 0, maxWindowMs = MARK_MAX_WINDOW_MS, onReady = ready)
-        }
-
-    /**
      * Stream [pcm] through the synthesis callback in chunks of at most
      * `callback.maxBufferSize` bytes (the system-imposed cap). The audio
      * is encoded little-endian per the `ENCODING_PCM_16BIT` contract.
@@ -1820,9 +1786,6 @@ class MarmaladeTtsService : TextToSpeechService() {
 
     companion object {
         private const val TAG = "MarmaladeTtsService"
-
-        /** Longest window the watermark marks at once on this path (#163). */
-        private const val MARK_MAX_WINDOW_MS = 1_000
 
 
         /**

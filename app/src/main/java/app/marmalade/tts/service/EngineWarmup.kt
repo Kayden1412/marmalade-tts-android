@@ -2,7 +2,6 @@ package app.marmalade.tts.service
 
 import android.content.Context
 import android.util.Log
-import app.marmalade.tts.audio.watermark.Watermark
 import app.marmalade.tts.data.ScreenReaderGrace
 import app.marmalade.tts.engine.EngineRegistry
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -33,8 +32,6 @@ import kotlinx.coroutines.launch
 @Singleton
 class EngineWarmup internal constructor(
     private val engines: EngineRegistry,
-    /** Loads the watermark generator (#163): every on-device synthesis needs it. */
-    private val warmWatermark: () -> Unit = {},
     /** False for an engine residency released under memory pressure (#181): warming it would only loop. */
     private val mayWarm: (String) -> Boolean = { true },
     /**
@@ -49,11 +46,9 @@ class EngineWarmup internal constructor(
     @Inject constructor(
         @ApplicationContext context: Context,
         engines: EngineRegistry,
-        watermark: Watermark,
         residency: EngineResidency,
     ) : this(
         engines,
-        watermark::warmUpAsync,
         residency::mayWarm,
         { ScreenReaderGrace.read(context.filesDir)?.let(ScreenReaderGrace::protectedEngines).orEmpty() },
     )
@@ -74,7 +69,6 @@ class EngineWarmup internal constructor(
         // included, so Persistent keepalive keeps it resident:
         // EngineResidency releases it too, and a load/release pair that
         // skipped it was asymmetric.
-        var loaded = false
         val keptGrace = keptGraceEngines()
         for (engine in engines.warmable) {
             val name = engine.engineName
@@ -88,7 +82,6 @@ class EngineWarmup internal constructor(
             }
             try {
                 engine.ensureModelLoaded()
-                loaded = true
                 Log.d(TAG, "$name engine warm-up complete")
             } catch (ex: Exception) {
                 // Not-installed is the common case; real failures will
@@ -96,8 +89,6 @@ class EngineWarmup internal constructor(
                 Log.d(TAG, "$name engine warm-up skipped: ${ex.message}")
             }
         }
-        // Only with an engine to mark: a fresh install has none yet.
-        if (loaded) warmWatermark()
     }
 
     companion object {

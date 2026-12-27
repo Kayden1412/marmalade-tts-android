@@ -5,8 +5,6 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.SystemClock
 import android.util.Log
-import app.marmalade.tts.audio.watermark.Watermark
-import app.marmalade.tts.audio.watermark.WatermarkStage
 import app.marmalade.tts.playback.AudioOutput
 import app.marmalade.tts.playback.ChunkTag
 import app.marmalade.tts.playback.OutputCommand
@@ -40,16 +38,12 @@ import javax.inject.Singleton
 class AudioTrackOutput internal constructor(
     private val onChunkHeard: () -> Unit,
     factory: PcmTrackFactory,
-    markStage: (sampleRate: Int) -> WatermarkStage<ChunkTag?>? = { null },
 ) : AudioOutput {
 
-    @Inject constructor(wakeLock: NarratorWakeLock, @ApplicationContext context: Context, watermark: Watermark) :
+    @Inject constructor(wakeLock: NarratorWakeLock, @ApplicationContext context: Context) :
         this(
             wakeLock::onChunk,
             PcmTrackFactory { NarratorCapture.wrap(AndroidPcmTrack(it), context.filesDir) },
-            // The last step before the track (#163): windows of 0.25–0.5 s, a
-            // tenth of a second of context each (WatermarkWindows).
-            markStage = { rate -> watermark.stage(rate, minWindowMs = MARK_MIN_WINDOW_MS, maxWindowMs = MARK_MAX_WINDOW_MS) },
         )
 
     @Volatile private var sink: (OutputEvent) -> Unit = {}
@@ -63,7 +57,6 @@ class AudioTrackOutput internal constructor(
             clock = SystemClock::elapsedRealtime,
             emit = ::emit,
             log = { Log.d(TAG, it) },
-            markStage = markStage,
         )
     }
 
@@ -124,10 +117,6 @@ class AudioTrackOutput internal constructor(
 
     companion object {
         private const val TAG = "AudioTrackOutput"
-
-        /** The writer's watermark windows (#163): bigger costs less CPU per second, smaller hears a speed change sooner. */
-        private const val MARK_MIN_WINDOW_MS = 250
-        private const val MARK_MAX_WINDOW_MS = 500
 
         /**
          * ~250 ms of 16-bit mono PCM, in bytes, as a whole number of frames.

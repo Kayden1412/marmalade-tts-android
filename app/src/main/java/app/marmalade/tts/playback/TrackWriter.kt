@@ -1,7 +1,6 @@
 package app.marmalade.tts.playback
 
 import app.marmalade.tts.audio.StreamingEffectChain
-import app.marmalade.tts.audio.watermark.WatermarkStage
 
 /**
  * One output track as [TrackWriter] sees it: Android's AudioTrack on the
@@ -72,14 +71,6 @@ fun interface PcmTrackFactory {
  * - **Parked tracks.** Writes never block. A head frozen for [stallMs] while
  *   playing with real audio unplayed is a track the OS parked (Android 16's
  *   audio hardening): [OutputEvent.TrackFailed].
- * - **The watermark is last** (#163). A marked session's shaped audio (after
- *   Tempo and effects) goes through the track's [WatermarkStage] ([markStage])
- *   before the track: marked off this thread, in windows, while the writer
- *   shapes up to [markAheadMs] ahead (so a speed change is heard that much
- *   later than without it). Whenever nothing more can be shaped, the stage
- *   marks what it holds at once. Unmarked audio (a cloud session, a voice
- *   sample, the padding) never shares the stage: a session switching between the two
- *   waits until the stage is empty, and padding only happens when it is.
  */
 class TrackWriter(
     private val track: Track,
@@ -90,9 +81,6 @@ class TrackWriter(
     private val stallMs: Long = DEFAULT_STALL_MS,
     private val idleReleaseMs: Long = DEFAULT_IDLE_RELEASE_MS,
     private val log: (String) -> Unit = {},
-    /** The watermark stage for a track at a sample rate (#163); null: audio goes out unmarked. */
-    private val markStage: (sampleRate: Int) -> WatermarkStage<ChunkTag?>? = { null },
-    private val markAheadMs: Int = DEFAULT_MARK_AHEAD_MS,
 ) {
     private class Mark(val frame: Long, val event: OutputEvent)
 
@@ -119,12 +107,6 @@ class TrackWriter(
     private var pending: ShortArray? = null
     private var pendingAt = 0
     private var pendingTag: ChunkTag? = null
-
-    /** [pending] bypassed the watermark stage (unmarked audio): the stage skips its frames once written. */
-    private var pendingUnmarked = false
-
-    /** The open track's watermark stage (#163); null until a marked session begins on it, or with marking off. */
-    private var stage: WatermarkStage<ChunkTag?>? = null
 
     /** Frames written since the track was built or flushed (padding included). */
     private var written = 0L
@@ -222,17 +204,11 @@ class TrackWriter(
             return 0
         }
         if (pending != null) return if (writePending()) 0 else fullWait()
-        val st = stage
-        st?.poll()?.let { seg ->
-            setPending(seg.pcm, seg.tag)
-            return if (writePending()) 0 else fullWait()
-        }
         val item = queue.firstOrNull()
         val progressed = when (item) {
             null -> false
             is OutputCommand.Begin -> begin(item)
-            // The stage holds enough ahead: wait for the marker.
-            is OutputCommand.Write -> if (st != null && st.queuedFrames >= markAhead(st)) false else shape(item)
+            is OutputCommand.Write -> shape(item)
             is OutputCommand.End -> end(item)
             else -> {
                 queue.removeFirst()
@@ -243,31 +219,17 @@ class TrackWriter(
             idleSince = null
             return if (pending == null || writePending()) 0 else fullWait()
         }
-        if (st != null && !st.idle) {
-            // Nothing more to shape for now: mark what the stage holds at once.
-            if (item !is OutputCommand.Write) st.flush()
-            noteDry()
-            return MARK_WAIT_MS
-        }
         return starved()
     }
 
-    private fun markAhead(st: WatermarkStage<*>): Int = st.sampleRate * markAheadMs / 1000
-
-    /** Shaped audio goes on: through the watermark for a marked session, else straight to the track. */
+    /** Shaped audio goes straight to the track. */
     private fun emitShaped(pcm: ShortArray, tag: ChunkTag?) {
         if (pcm.isEmpty()) return
-        val st = stage
-        if (st != null && session?.watermark == true) {
-            st.submit(pcm, tag)
-        } else {
-            setPending(pcm, tag)
-            pendingUnmarked = true
-        }
+        setPending(pcm, tag)
     }
 
-    /** Frames shaped and not yet accepted by the track: [pending] and the watermark stage's. */
-    private fun shapedAhead(): Int = pendingSize() + (stage?.queuedFrames ?: 0)
+    /** Frames shaped and not yet accepted by the track. */
+    private fun shapedAhead(): Int = pendingSize()
 
     /**
      * The device refused, broke or parked the track: release it and fail
@@ -292,22 +254,15 @@ class TrackWriter(
 
     private fun begin(item: OutputCommand.Begin): Boolean {
         val current = out
-        val st = stage
         if (current != null && current.sampleRate != item.sampleRate) {
             // Another rate: the audio ahead must be heard first — at the
             // boundary frame the track is rebuilt.
-            if (st != null && !st.idle) return false
             if (head() < realEnd) return false
             fireMarks(all = true)
             log("$name: rebuild ${current.sampleRate} → ${item.sampleRate} Hz at the session boundary")
             releaseTrack("rate change")
         }
-        // An unmarked session waits for the marked audio ahead of it.
-        if (!item.watermark && stage?.idle == false) return false
         if (out == null && !openTrack(item)) return true
-        // Made at the track's first marked session: a track only unmarked
-        // audio uses (a cloud voice, a voice sample, #204) never loads the marker.
-        if (item.watermark && stage == null) stage = markStage(item.sampleRate)
         queue.removeFirst()
         session = item
         chain = StreamingEffectChain(item.effectBlocks, item.sampleRate, liveTempo = tempos[item.sessionId] ?: item.tempo)
@@ -355,12 +310,11 @@ class TrackWriter(
         pending = pcm
         pendingAt = 0
         pendingTag = tag
-        pendingUnmarked = false
     }
 
     /** Paused with only padding left unplayed: flush it (and so reset the head). True when it did. */
     private fun dropPaddingIfHeard(): Boolean {
-        if (out == null || pending != null || written == 0L || stage?.idle == false) return false
+        if (out == null || pending != null || written == 0L) return false
         fireMarks()
         if (marks.isNotEmpty() || head() < realEnd) return false
         flushTrack()
@@ -393,8 +347,6 @@ class TrackWriter(
             pendingAt += n
             written += n
             realEnd = written
-            // Unmarked frames keep their place in the marked stream (the 20 ms grid).
-            if (pendingUnmarked) stage?.skip(n)
         }
         if (pendingAt < pcm.size) return false
         pending = null
@@ -455,7 +407,6 @@ class TrackWriter(
             }
             written += accepted
             paddedFrames += accepted
-            stage?.skip(accepted)
         }
         return PAD_WAIT_MS
     }
@@ -510,8 +461,6 @@ class TrackWriter(
         } catch (_: RuntimeException) { /* a dead track */ }
         log("$name: track released ($why)")
         out = null
-        stage?.clear()
-        stage = null
         started = false
         pending = null
         pendingTag = null
@@ -528,7 +477,6 @@ class TrackWriter(
         t.flush()
         pending = null
         pendingTag = null
-        stage?.clear()
         marks.clear()
         resetPosition()
     }
@@ -684,12 +632,6 @@ class TrackWriter(
 
         /** [step]'s "wait for the next command, however long". */
         const val UNTIL_COMMAND = Long.MAX_VALUE
-
-        /** How far the writer shapes ahead of the track into the watermark stage: a speed change is heard this much later. */
-        const val DEFAULT_MARK_AHEAD_MS = 500
-
-        /** Waiting on the marker: look again this soon. */
-        private const val MARK_WAIT_MS = 5L
 
         private const val FULL_WAIT_MS = 10L
         private const val PAD_WAIT_MS = 5L

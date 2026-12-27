@@ -16,9 +16,6 @@ import app.marmalade.tts.data.PrimaryPointers
 import app.marmalade.tts.data.PrimaryAliasRepository
 import app.marmalade.tts.audio.EffectBlock
 import app.marmalade.tts.audio.EffectResolver
-import app.marmalade.tts.audio.watermark.MarkingLatency
-import app.marmalade.tts.audio.watermark.Watermark
-import app.marmalade.tts.audio.watermark.WatermarkModel
 import app.marmalade.tts.data.CloudApiVoiceCatalog
 import app.marmalade.tts.data.HiddenLanguages
 import app.marmalade.tts.data.KittenDirectVoiceCatalog
@@ -49,7 +46,6 @@ import app.marmalade.tts.preprocessing.EngineProfiles
 import app.marmalade.tts.preprocessing.Preprocessor
 import app.marmalade.tts.preprocessing.PreprocessingRules
 import java.util.Locale
-import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.sin
 import kotlinx.coroutines.flow.Flow
@@ -169,10 +165,6 @@ class MarmaladeTtsServiceTest {
         // only the VITS-routing ones.
         setField(service, "vits", fakeVits)
         setField(service, "voiceDao", fakeDao)
-        // A mark of zero: the audio comes out as the engine made it, so the
-        // tests below compare against the engine's PCM. The watermark's own
-        // tests set a real offset.
-        setField(service, "watermark", watermarkAdding(0f))
         setField(service, "preprocessor", preprocessor)
         setField(service, "settings", fakeSettings)
         // Asked whether a download hint's engine is being fetched (#334); nothing is.
@@ -3490,87 +3482,6 @@ class MarmaladeTtsServiceTest {
         method.invoke(request, language, country, "")
     }
 
-    /** A [Watermark] whose "generator" adds [level] to every 16 kHz sample, marking on [executor] (the calling thread by default). */
-    private fun watermarkAdding(level: Float, executor: Executor = Executor { it.run() }) =
-        Watermark({ WatermarkModel { FloatArray(it.size) { level } } }, { true }, executor, {})
-
-    private fun pcmOf(callback: FakeSynthesisCallback): ShortArray {
-        val b = callback.bytes.toByteArray()
-        return ShortArray(b.size / 2) { ((b[2 * it].toInt() and 0xFF) or (b[2 * it + 1].toInt() shl 8)).toShort() }
-    }
-
-    // -- the watermark is the last step on both paths (#163) ---------------
-
-    @Test
-    fun onSynthesizeText_streaming_isWatermarked() {
-        fakeEngine.nextPcm = ShortArray(30_000) { (it % 200).toShort() }
-        setField(service, "watermark", watermarkAdding(0.01f))
-        val callback = FakeSynthesisCallback()
-        service.onSynthesizeText(pickedAlias("hello world", englishDefault), callback)
-        val out = pcmOf(callback)
-        assertEquals(30_000, out.size)
-        // 0.01 of full scale on every sample; the resampler rings a little at
-        // each window's ends (a window holds at most one second, 24_000).
-        for (i in 100 until 29_900) if (i % 24_000 !in 100..23_900) continue else assertEquals("sample $i", (i % 200 + 328).toDouble(), out[i].toDouble(), 2.0)
-    }
-
-    @Test
-    fun onSynthesizeText_streaming_isWatermarkedOnItsOwnThread() {
-        // The production shape: marking on a thread of its own, not the caller's.
-        val exec = Executors.newSingleThreadExecutor()
-        try {
-            fakeEngine.nextPcm = ShortArray(30_000) { (it % 200).toShort() }
-            setField(service, "watermark", watermarkAdding(0.01f, exec))
-            val callback = FakeSynthesisCallback()
-            service.onSynthesizeText(pickedAlias("hello world", englishDefault), callback)
-            val out = pcmOf(callback)
-            assertEquals(30_000, out.size)
-            for (i in 100 until 29_900) if (i % 24_000 !in 100..23_900) continue else assertEquals("sample $i", (i % 200 + 328).toDouble(), out[i].toDouble(), 2.0)
-        } finally {
-            exec.shutdownNow()
-        }
-    }
-
-    @Test
-    fun onSynthesizeText_batchedEmotion_isWatermarked() {
-        fakeEngine.nextPcm = ShortArray(30_000) { (it % 200).toShort() }
-        val plain = FakeSynthesisCallback()
-        service.onSynthesizeText(pickedAlias("hello world 😭", englishDefault), plain)
-        setField(service, "watermark", watermarkAdding(0.01f))
-        val marked = FakeSynthesisCallback()
-        service.onSynthesizeText(pickedAlias("hello world 😭", englishDefault), marked)
-        val a = pcmOf(plain)
-        val b = pcmOf(marked)
-        assertEquals(a.size, b.size)
-        assertTrue(a.isNotEmpty())
-        for (i in 100 until a.size - 100) if (i % 24_000 !in 100..23_900) continue else assertEquals("sample $i", (a[i] + 328).toDouble(), b[i].toDouble(), 2.0)
-    }
-
-    @Test
-    fun onSynthesizeText_streaming_engineAllowsForTheMarkingDelay() {
-        fakeEngine.nextPcm = ShortArray(2_400)
-        service.onSynthesizeText(pickedAlias("hello world", englishDefault), FakeSynthesisCallback())
-        assertEquals(listOf<Long?>(MarkingLatency.START_MS), fakeEngine.markingDelays)
-    }
-
-    @Test
-    fun onSynthesizeText_markingOff_engineSeesNoDelay() {
-        setField(service, "watermark", Watermark({ WatermarkModel { FloatArray(it.size) } }, { false }, { it.run() }, {}))
-        fakeEngine.nextPcm = ShortArray(2_400)
-        service.onSynthesizeText(pickedAlias("hello world", englishDefault), FakeSynthesisCallback())
-        assertEquals(listOf<Long?>(null), fakeEngine.markingDelays)
-    }
-
-    @Test
-    fun onSynthesizeText_cloudVoice_isNotWatermarked() {
-        val cloud = installCloudVoices("bf_alice").apply { nextPcm = ShortArray(30_000) { (it % 200).toShort() } }
-        setField(service, "watermark", watermarkAdding(0.01f))
-        val callback = FakeSynthesisCallback()
-        service.onSynthesizeText(pickedAlias("hello world", "${CloudApiVoiceCatalog.ENGINE}:venice:tts-kokoro:bf_alice"), callback)
-        // Exactly the provider's audio: no mark added.
-        assertArrayEquals(cloud.nextPcm, pcmOf(callback))
-    }
-
     // -- text the voice can't read (#295, Max 2026-12-02) --------------------
 
     private val devanagari = "यह फ़ाइल तैयार है।"
@@ -4113,19 +4024,16 @@ class MarmaladeTtsServiceTest {
 
     /**
      * #327 re-check F4: what changes the rendered line is in the cache's key:
-     * the alias's reading language, and whether audio is marked.
+     * the alias's reading language.
      */
     @Test
-    fun noVoiceLine_aChangedReadingLanguageOrMarkIsRenderedAgain() {
+    fun noVoiceLine_aChangedReadingLanguageIsRenderedAgain() {
         installPocketPrimary()
         fakeEngine.nextPcm = ShortArray(4096) { (it % 100).toShort() }
         assertSpokeWithoutError(speak(fromScreenReader(devanagari)))
         installPocketPrimary(phonemizationLanguage = "en")
         assertSpokeWithoutError(speak(fromScreenReader(devanagari)))
         assertEquals(2, fakeEngine.calls.size)
-        setField(service, "watermark", Watermark({ WatermarkModel { FloatArray(it.size) } }, { false }, Executor { it.run() }, {}))
-        assertSpokeWithoutError(speak(fromScreenReader(devanagari)))
-        assertEquals(3, fakeEngine.calls.size)
     }
 
     /** Review L1: the line's start-up failing (a DataStore read) closes quietly, never an error to the screen reader. */

@@ -2,12 +2,10 @@ package app.marmalade.tts.playback
 
 import app.marmalade.tts.data.SentencePause
 import app.marmalade.tts.engine.LivePlaybackRate
-import app.marmalade.tts.engine.MarkingDelay
 import app.marmalade.tts.engine.SentenceGaps
 import java.util.TreeMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -104,7 +102,6 @@ class Narrator(
     private val workDispatcher: CoroutineDispatcher,
     private val config: NarratorConfig = NarratorConfig(),
     private val log: (String) -> Unit = {},
-    private val watermark: WatermarkPort = WatermarkPort.None,
     private val samples: SampleDecoder = SampleDecoder { error("no voice samples: $it") },
 ) : NarratorControl, NarratorShell {
 
@@ -481,9 +478,6 @@ class Narrator(
                 // Only a one-shot resolves its speed: an article opens with one.
                 if (s.speed == null) s.speed = clampOneShotSpeed(v.aliasSpeed)
                 log("voice session=${s.id} engine=${v.engine} voice=${v.voiceId} speed=${s.tempo}")
-                // On-device audio is marked (#163): load the marker alongside
-                // the engine. A voice sample carries its own mark (#204).
-                if (marked(v)) watermark.warmUp()
             }
             .onFailure { fail(s, if (it is NoVoiceException) FailureKind.MODEL_MISSING else FailureKind.FAILED, it.message) }
     }
@@ -915,9 +909,7 @@ class Narrator(
         val sessionId = s.id
         val rate = s.tempo
         s.liveTempo.value = rate
-        // Marked audio is heard later than the engine emits it (#163): its pacing allows for that.
-        val markDelay = if (voice.cloud) null else watermark.delay()
-        val context = workDispatcher + LivePlaybackRate(s.liveTempo) + (markDelay?.let { MarkingDelay(it) } ?: EmptyCoroutineContext)
+        val context = workDispatcher + LivePlaybackRate(s.liveTempo)
         val job = scope.launch(context) {
             // Here, not on the loop: Stop, Pause and focus changes mustn't queue behind a release.
             residency.awaitRelease(voice.engine)
@@ -948,9 +940,6 @@ class Narrator(
 
     /** Renders on an on-device engine: not a cloud voice, not a voice sample (#204). */
     private fun usesEngine(voice: ResolvedVoice): Boolean = !voice.cloud && voice.sample == null
-
-    /** Gets the watermark (#163): on-device speech (a voice sample is marked when rendered, #204). */
-    private fun marked(voice: ResolvedVoice): Boolean = usesEngine(voice)
 
     /** The paragraph pause after [segment] (#96): none after the session's last. */
     private fun paragraphPauseMs(s: Session, segment: Int): Int {
@@ -1138,7 +1127,7 @@ class Narrator(
             if (!s.begun) {
                 val first = firstWritable(s) ?: return
                 output.submit(
-                    OutputCommand.Begin(track, s.id, s.epoch, first.sampleRate, s.voice!!.effectBlocks, s.tempo, watermark = marked(s.voice!!)),
+                    OutputCommand.Begin(track, s.id, s.epoch, first.sampleRate, s.voice!!.effectBlocks, s.tempo),
                 )
                 s.begun = true
                 if (track == Track.Interrupt) interruptOpen = true

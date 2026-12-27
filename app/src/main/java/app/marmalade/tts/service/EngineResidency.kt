@@ -6,7 +6,6 @@ import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
-import app.marmalade.tts.audio.watermark.Watermark
 import app.marmalade.tts.data.SettingsRepository
 import app.marmalade.tts.engine.EngineRegistry
 import app.marmalade.tts.playback.ResidencyPort
@@ -103,11 +102,6 @@ class EngineResidency internal constructor(
      * triggered it going away. IO, never Main: `release()` blocks.
      */
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    /**
-     * Released by a sweep that keeps no engine resident: the watermark
-     * generator (#163), which only on-device syntheses use.
-     */
-    private val releaseWhenAllIdle: () -> Unit = {},
     /** Engines that may stay resident outside Persistent. */
     private val maxResident: Int = MAX_RESIDENT,
     /** Is our own Java heap nearly full? [javaHeapLow] in the app. */
@@ -120,13 +114,11 @@ class EngineResidency internal constructor(
         @ApplicationContext context: Context,
         settings: SettingsRepository,
         engines: EngineRegistry,
-        watermark: Watermark,
     ) : this(
         releasers = engines.onDevice.associateTo(LinkedHashMap()) { it.engineName to it::release },
         keepaliveMode = { settings.keepaliveMode.first() },
         clock = SystemClock::elapsedRealtime,
         lowMemory = { systemLowOnMemory(context) },
-        releaseWhenAllIdle = watermark::release,
         heapLow = ::javaHeapLow,
         isLoaded = { name -> engines.find(name)?.isLoaded() ?: true },
     )
@@ -282,7 +274,6 @@ class EngineResidency internal constructor(
         val keepAll = !pressure && !heapFull && keepaliveMode() == KeepaliveMode.Persistent
         val idleLimitMs = if (pressure) minOf(PRESSURE_IDLE_MS, idleTimeoutMs) else idleTimeoutMs
         val now = clock()
-        var kept = 0
         for ((name, release) in releasers) {
             val why = synchronized(stateLock) {
                 // Re-checked here, inside the serialized section, and not at
@@ -297,7 +288,6 @@ class EngineResidency internal constructor(
                     (heapFull || (!keepAll && newerResidents(name, now, idleLimitMs) >= maxResident))
                 if (warm && !overCap) {
                     // "Kept" means it may be loaded: used, selected or warm by choice.
-                    if (last != null || name == selected || keepAll) kept++
                     return@synchronized null
                 }
                 evicting += name
@@ -333,7 +323,6 @@ class EngineResidency internal constructor(
                 }
             }
         }
-        if (kept == 0) releaseWhenAllIdle()
     }
 
     /**

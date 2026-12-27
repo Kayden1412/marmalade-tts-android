@@ -39,9 +39,6 @@ class NarratorHarness(private val test: TestScope, config: NarratorConfig = Narr
     val rtfs = ArrayList<Pair<String, Double>>()
     val logs = ArrayList<String>()
 
-    /** The watermark port (#163): marking on with a 250 ms delay unless a test turns it off. */
-    var markingOn = true
-    var watermarkWarmUps = 0
 
     /** Voice samples decoded (#204): asset → [sampleMs] of 48 kHz audio. */
     val decodedSamples = ArrayList<String>()
@@ -93,12 +90,6 @@ class NarratorHarness(private val test: TestScope, config: NarratorConfig = Narr
         workDispatcher = dispatcher,
         config = config,
         log = { logs += "${now()} $it" },
-        watermark = object : WatermarkPort {
-            override fun warmUp() {
-                watermarkWarmUps++
-            }
-            override fun delay(): (() -> Long)? = if (markingOn) ({ 250L }) else null
-        },
         samples = { asset ->
             decodedSamples += asset
             SynthAudio(ShortArray(48 * sampleMs) { 1000 }, 48_000)

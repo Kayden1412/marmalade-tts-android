@@ -27,9 +27,6 @@ class EngineResidencyTest {
     /** Records which engines got released, in order. */
     private class Releases {
         val names = mutableListOf<String>()
-
-        /** Times the watermark generator was released (#163). */
-        var watermark = 0
     }
 
     private var now = 1_000L
@@ -53,7 +50,6 @@ class EngineResidencyTest {
         idleTimeoutMs = SMART_TIMEOUT_MS,
         lowMemory = { lowMemory },
         scope = sweepScope,
-        releaseWhenAllIdle = { released.watermark++ },
         isLoaded = isLoaded,
     )
 
@@ -62,7 +58,6 @@ class EngineResidencyTest {
         val released = Releases()
         residency(released, backgroundScope).sweepNow()
         assertEquals(listOf(vits, small, pocket), released.names)
-        assertEquals(1, released.watermark)
     }
 
     @Test
@@ -71,29 +66,6 @@ class EngineResidencyTest {
         val released = Releases()
         residency(released, backgroundScope, isLoaded = { false }).sweepNow()
         assertEquals(listOf(vits, small, pocket), released.names)
-    }
-
-    // -- the watermark generator (#163) goes once no engine is kept ------------
-
-    @Test
-    fun `watermark generator stays while an engine is kept`() = runTest {
-        val released = Releases()
-        val r = residency(released, backgroundScope)
-        r.beginSynth(pocket)
-        r.endSynth(pocket)
-        r.sweepNow()
-        assertEquals(0, released.watermark)
-        now += SMART_TIMEOUT_MS + 1
-        r.sweepNow()
-        assertEquals(1, released.watermark)
-    }
-
-    @Test
-    fun `watermark generator stays under persistent keepalive`() = runTest {
-        val released = Releases()
-        mode = KeepaliveMode.Persistent
-        residency(released, backgroundScope).sweepNow()
-        assertEquals(0, released.watermark)
     }
 
     @Test
